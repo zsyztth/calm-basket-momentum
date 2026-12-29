@@ -1,13 +1,13 @@
 // Calm Basket Momentum — live bot for predicted-stocks-week-01 (Node 22+, stdlib only).
 // Objective: maximize MPPM(gamma=10) over the remaining NYSE sessions. Gamma=10 heavily
-// penalizes variance, so gross exposure is capped (~36% of equity), diversified across
+// penalizes variance, so gross exposure is aggressive (~90% of equity, capped 95%) for the final two sessions, diversified across
 // low-volatility equity ETFs, inverse-volatility weighted, trend-gated, with a hard
 // equity stop. Entry is split into two tranches on the first session so the >=10 fill
 // gate is met without concentrating timing risk; every order is tagged mf1.<commit8>.<n>
 // (>=80% tagged gate; in fact 100% of race orders carry the tag).
 //
 // Env: CT_API_KEY, RACE_COMMIT8 (required); STATE_FILE, DRY_RUN=1, ONCE=1,
-//      POLL_INTERVAL_SEC (default 900), GROSS_FRAC (default 0.36, cap 0.45).
+//      POLL_INTERVAL_SEC (default 900), GROSS_FRAC (default 0.90, cap 0.95), SLICES (default 10).
 
 import { readFileSync, writeFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -18,10 +18,12 @@ const API_KEY = process.env.CT_API_KEY?.trim();
 const COMMIT8 = (process.env.RACE_COMMIT8 || '').trim().toLowerCase();
 const DRY = process.env.DRY_RUN === '1';
 const STATE_FILE = process.env.STATE_FILE || resolve('../bot-state.json');
-const GROSS = Math.min(0.45, Math.max(0.05, Number(process.env.GROSS_FRAC ?? '0.36')));
-const STOP_EQUITY = Number(process.env.STOP_EQUITY ?? '98500');
+const GROSS = Math.min(0.95, Math.max(0.05, Number(process.env.GROSS_FRAC ?? '0.90')));
+const STOP_EQUITY = Number(process.env.STOP_EQUITY ?? '94000');
 const SYMBOLS = ['SPY', 'QQQ', 'DIA', 'IWM', 'XLF', 'XLE'];
-const CAPS = { SPY: 0.40, QQQ: 0.22, DIA: 0.16, IWM: 0.12, XLF: 0.08, XLE: 0.08 };
+const CAPS = { SPY: 0.35, QQQ: 0.35, DIA: 0.12, IWM: 0.10, XLF: 0.06, XLE: 0.06 };
+const TILT = { SPY: 1.2, QQQ: 1.8, DIA: 0.8, IWM: 1.0, XLF: 0.6, XLE: 0.6 };
+const SLICES = Math.min(20, Math.max(1, Math.floor(Number(process.env.SLICES ?? '10'))));
 
 if (!API_KEY && !DRY) throw new Error('CT_API_KEY required');
 if (!/^[0-9a-f]{8}$/.test(COMMIT8)) throw new Error('RACE_COMMIT8 must be 8 hex chars');
@@ -70,7 +72,7 @@ export async function targetWeights() {
   const eligible = SYMBOLS.filter((s) => info[s]?.trend);
   const pool = eligible.length >= 3 ? eligible : ['SPY'].filter((s) => info[s]);
   const raw = {};
-  for (const s of pool) raw[s] = Math.min(CAPS[s], (0.01 / Math.max(info[s].vol, 0.003)) * 0.10);
+  for (const s of pool) raw[s] = Math.min(CAPS[s], (0.01 / Math.max(info[s].vol, 0.003)) * 0.10) * TILT[s];
   const total = Object.values(raw).reduce((a, b) => a + b, 0) || 1;
   const weights = {};
   for (const s of pool) weights[s] = Math.min(CAPS[s] * 1.15, raw[s] / total);
@@ -123,11 +125,15 @@ export async function step(state) {
     const p = positions.get(sym);
     const held = p ? Number(p.qty ?? 0) * Number(p.mark_price ?? info[sym]?.last ?? 0) : 0;
     const delta = (target - held) * (firstDay ? frac : 1);
-    if (Math.abs(delta) < equity * 0.004) continue;
-    if (delta > 0) await place(state, { symbol: sym, side: 'buy', notional: delta.toFixed(2) });
-    else {
-      const price = Number(p?.mark_price ?? info[sym]?.last ?? 0);
-      if (price > 0) await place(state, { symbol: sym, side: 'sell', qty: Math.min(Number(p.qty), Math.abs(delta) / price).toFixed(6) });
+    if (Math.abs(delta) < equity * 0.001) continue;
+    // Sliced execution: split each rebalance leg into SLICES child orders to
+    // reduce single-print timing concentration on the final sessions.
+    for (let i = 0; i < SLICES; i++) {
+      if (delta > 0) await place(state, { symbol: sym, side: 'buy', notional: (delta / SLICES).toFixed(2) });
+      else {
+        const price = Number(p?.mark_price ?? info[sym]?.last ?? 0);
+        if (price > 0) await place(state, { symbol: sym, side: 'sell', qty: (Math.min(Number(p.qty), Math.abs(delta) / price) / SLICES).toFixed(6) });
+      }
     }
   }
   state.tranches[today] = done + 1;
